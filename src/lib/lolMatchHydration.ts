@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { prunePlayerMatches } from "@/lib/matchRetention";
+import { slimLolMatchRaw } from "@/lib/matchSlim.mjs";
 import { getMatchById } from "@/lib/riot";
 import { Match } from "@/models/match";
 import { Player } from "@/models/player";
@@ -199,7 +200,7 @@ export async function ensureMatchDetailStored(params: { matchId: string; matchRe
     return existing;
   }
 
-  const raw = (await getMatchById(matchId, params.matchRegion)) as StoredMatchRaw;
+  const raw = slimLolMatchRaw((await getMatchById(matchId, params.matchRegion)) as StoredMatchRaw);
   const info = raw?.info ?? {};
   const now = new Date();
 

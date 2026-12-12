@@ -92,9 +92,11 @@ function cdragonAssetUrl(path: unknown) {
   const gameDataPrefix = "/lol-game-data/assets/";
   let url: string;
   if (raw.toLowerCase().startsWith(gameDataPrefix)) {
-    url = `${GAME_DATA_BASE}/${raw.slice(gameDataPrefix.length).toLowerCase()}`;
+    // CommunityDragon paths are case-sensitive. Only normalize the prefix;
+    // lowercasing the asset path makes otherwise valid item/champion icons 404.
+    url = `${GAME_DATA_BASE}/${raw.slice(gameDataPrefix.length)}`;
   } else {
-    url = `${CDRAGON_BASE}/${raw.replace(/^\/+/, "").toLowerCase()}`;
+    url = `${CDRAGON_BASE}/${raw.replace(/^\/+/, "")}`;
   }
   return proxiedCdragonImageUrl(url);
 }

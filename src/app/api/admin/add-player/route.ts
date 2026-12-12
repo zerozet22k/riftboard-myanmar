@@ -57,7 +57,7 @@ export async function POST(req: NextRequest) {
       group: "burmese",
       status: "approved",
       requestedAt: player.leaderboard?.requestedAt ?? now,
-      approvedAt: now,
+      approvedAt: player.leaderboard?.approvedAt ?? now,
     };
     await player.save();
     const savedPlayerId = String(player._id);

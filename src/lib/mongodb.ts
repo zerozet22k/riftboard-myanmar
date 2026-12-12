@@ -12,10 +12,10 @@ function mongoDnsServers() {
   return configuredServers.length ? configuredServers : ["1.1.1.1", "8.8.8.8"];
 }
 
-if (
-  MONGODB_URI.startsWith("mongodb+srv://") &&
-  dns.getServers().every((server) => server === "127.0.0.1" || server === "::1")
-) {
+// SRV lookups are especially sensitive to container/host DNS shims. Use the
+// configured public resolvers up front instead of waiting for the first
+// connection attempt to time out.
+if (MONGODB_URI.startsWith("mongodb+srv://")) {
   dns.setServers(mongoDnsServers());
 }
 

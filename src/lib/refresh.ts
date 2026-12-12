@@ -38,6 +38,8 @@ import {
   isTftRetryBackoffActive,
 } from "@/lib/riotIdentityPolicy.mjs";
 import { approvedCommunityLeaderboardQuery } from "@/lib/communityLeaderboard";
+import { refreshDueScore } from "@/lib/refreshSchedule.mjs";
+import { slimLolMatchRaw } from "@/lib/matchSlim.mjs";
 import {
   PLAYER_MATCH_RETENTION_LIMIT,
   prunePlayerMatches,
@@ -72,6 +74,8 @@ type LolMatchParticipant = {
   championId?: number;
   teamId?: number;
   teamPosition?: string;
+  lane?: string;
+  role?: string;
   win?: boolean;
   kills?: number;
   deaths?: number;
@@ -357,7 +361,15 @@ function extractPlayerMatchSummary(match: LolMatchPayload, puuid: string) {
     championId: typeof me?.championId === "number" ? me.championId : undefined,
     teamId: typeof me?.teamId === "number" ? me.teamId : undefined,
 
-    teamPosition: typeof me?.teamPosition === "string" ? me.teamPosition : undefined, // ✅ ADD
+    // Match-v5 normally provides teamPosition, but older/edge-mode payloads
+    // may only populate lane. Keep the fallback so the UI does not silently
+    // turn a missing role into an unrelated lane.
+    teamPosition:
+      typeof me?.teamPosition === "string" && me.teamPosition.trim()
+        ? me.teamPosition
+        : typeof me?.lane === "string" && me.lane.trim()
+          ? me.lane
+          : undefined,
 
     win: typeof me?.win === "boolean" ? me.win : undefined,
 
@@ -518,7 +530,7 @@ async function syncMatchIdsForPlayer(params: {
       }
 
       if (!payload) {
-        payload = asLolMatchPayload(await getMatchById(matchId, matchRegion));
+        payload = asLolMatchPayload(slimLolMatchRaw(await getMatchById(matchId, matchRegion)));
 
         const info = payload?.info ?? {};
         const queueId = typeof info.queueId === "number" ? info.queueId : undefined;
@@ -1368,6 +1380,58 @@ export async function refreshAllPlayers(opts?: {
     tftMatchSync: 1,
   } as const;
 
+  async function selectRegularPlayers(query: Record<string, unknown>, count: number) {
+    if (count <= 0) return [];
+    if (!opts?.leaderboardOnly || opts?.syncLolProfile === false) {
+      return Player.find(query, playerProjection).sort(playerSort).limit(count).lean();
+    }
+
+    const candidates = await Player.find(query, playerProjection).lean();
+    if (!candidates.length) return [];
+    const now = Date.now();
+    const dayAgo = now - 24 * 60 * 60 * 1000;
+    const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+    const activity = await PlayerMatch.aggregate<{
+      _id: Types.ObjectId;
+      games24h: number;
+      games7d: number;
+    }>([
+      {
+        $match: {
+          playerId: { $in: candidates.map((player) => player._id) },
+          gameCreation: { $gte: weekAgo },
+        },
+      },
+      {
+        $group: {
+          _id: "$playerId",
+          games24h: {
+            $sum: { $cond: [{ $gte: ["$gameCreation", dayAgo] }, 1, 0] },
+          },
+          games7d: { $sum: 1 },
+        },
+      },
+    ]);
+    const activityByPlayer = new Map(activity.map((row) => [String(row._id), row]));
+
+    return candidates
+      .map((player) => {
+        const counts = activityByPlayer.get(String(player._id));
+        const games24h = counts?.games24h ?? 0;
+        const games7d = counts?.games7d ?? 0;
+        const rankAt = latestLolRankFetchAt(player) ?? player.lastRefreshAt;
+        const rankScore = refreshDueScore(rankAt, games24h, games7d, now);
+        const matchScore = opts?.syncMatches === true && player.matchSync?.enabled !== false
+          ? refreshDueScore(player.matchSync?.lastSyncAt ?? rankAt, games24h, games7d, now)
+          : 0;
+        return { player, score: Math.max(rankScore, matchScore) };
+      })
+      .filter(({ score }) => opts?.force || score >= 1)
+      .sort((a, b) => b.score - a.score || String(a.player._id).localeCompare(String(b.player._id)))
+      .slice(0, count)
+      .map(({ player }) => player);
+  }
+
   let players;
   if (
     opts?.leaderboardOnly &&
@@ -1395,20 +1459,11 @@ export async function refreshAllPlayers(opts?: {
           $nin: queuedPlayers.map((player) => player._id),
         };
       }
-      const regularPlayers = await Player.find(
-        regularQuery,
-        playerProjection
-      )
-        .sort(playerSort)
-        .limit(remaining)
-        .lean();
+      const regularPlayers = await selectRegularPlayers(regularQuery, remaining);
       players = [...queuedPlayers, ...regularPlayers];
     }
   } else {
-    players = await Player.find(q, playerProjection)
-      .sort(playerSort)
-      .limit(limit)
-      .lean();
+    players = await selectRegularPlayers(q, limit);
   }
 
   const errors: { playerId: string; name?: string; error: string }[] = [];

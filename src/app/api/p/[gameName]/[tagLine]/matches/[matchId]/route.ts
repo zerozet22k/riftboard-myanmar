@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import { dbConnect } from "@/lib/mongodb";
 import { enrichMatchParticipants } from "@/lib/participantProfiles";
 import { buildPlayerLookupQuery } from "@/lib/playerIdentity";
@@ -29,6 +29,8 @@ type MatchParticipantRaw = {
   champLevel?: number;
   teamId?: number;
   teamPosition?: string;
+  lane?: string;
+  role?: string;
   win?: boolean;
   kills?: number;
   deaths?: number;
@@ -194,7 +196,7 @@ function participantSummary(participant: MatchParticipantRaw, mePuuidLower: stri
     championId: safeNum(participant.championId),
     champLevel: safeNum(participant.champLevel),
     teamId: safeNum(participant.teamId),
-    teamPosition: safeStr(participant.teamPosition),
+    teamPosition: safeStr(participant.teamPosition) ?? safeStr(participant.lane),
     primaryStyle: safeNum(styles[0]?.style),
     primaryRune: safeNum(styles[0]?.selections?.[0]?.perk),
     subStyle: safeNum(styles[1]?.style),
@@ -335,6 +337,9 @@ export async function GET(
           }
         : null,
       cacheOnly: true,
+      // Opening a match shows cached ranks immediately; stale ones refresh
+      // after the response so the next view is current.
+      scheduleStaleRefresh: (task) => after(task),
     });
 
     const blue = enrichedParticipants.filter((participant) => participant.teamId === 100).sort(sortByRole);

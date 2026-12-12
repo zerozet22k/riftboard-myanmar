@@ -5,7 +5,7 @@ import {
   getSummonerByPuuid,
 } from "@/lib/riot";
 import { ParticipantProfile, type ParticipantProfileDoc } from "@/models/participantProfile";
-import type { RankSnapshot } from "@/models/player";
+import { Player, type RankSnapshot } from "@/models/player";
 
 const SOLO_QUEUE = "RANKED_SOLO_5x5";
 const FLEX_QUEUE = "RANKED_FLEX_SR";
@@ -231,22 +231,102 @@ async function fetchLiveParticipantProfile(
   return payload;
 }
 
+// Puuids with a background rank refresh in flight on this instance, so repeat
+// opens of the same match do not spend the Riot key twice.
+const inFlightRankRefresh = new Set<string>();
+
+/**
+ * Refresh one participant's rank with a single Riot call (league entries).
+ * The Riot ID comes from the match data, so account/summoner calls are skipped.
+ */
+async function refreshParticipantRank(
+  puuid: string,
+  platform: string,
+  existing: ParticipantProfileDoc | null,
+  fallbackGameName: string | null,
+  fallbackTagLine: string | null
+): Promise<ParticipantProfileDoc> {
+  const now = new Date();
+  const entries = await getLeagueEntriesByPuuid(platform, puuid);
+  const updates: Partial<ParticipantProfileDoc> = {
+    gameName: fallbackGameName ?? existing?.gameName ?? undefined,
+    tagLine: fallbackTagLine ?? existing?.tagLine ?? undefined,
+    platform,
+    solo: rankSnapshotFromEntries(entries, SOLO_QUEUE, now),
+    flex: rankSnapshotFromEntries(entries, FLEX_QUEUE, now),
+    lastSeenAt: now,
+    lastRankFetchAt: now,
+  };
+  await upsertParticipantProfile(puuid, updates);
+  return { ...(existing ?? {}), ...updates, puuid } as ParticipantProfileDoc;
+}
+
+function settleWithin<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  if (ms <= 0) return Promise.resolve(null);
+  return Promise.race([
+    promise.then((value) => value, () => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+}
+
+// Total time a match-detail request may wait for first-time rank lookups.
+const FIRST_VIEW_RANK_BUDGET_MS = 3000;
+
+function toTrackedProfile(player: {
+  puuid?: string | null;
+  gameName?: string | null;
+  tagLine?: string | null;
+  platform?: string | null;
+  profileIconId?: number | null;
+  summonerLevel?: number | null;
+  solo?: RankSnapshot | null;
+  flex?: RankSnapshot | null;
+}): TrackedSelfProfile {
+  return {
+    puuid: String(player.puuid ?? ""),
+    gameName: String(player.gameName ?? ""),
+    tagLine: String(player.tagLine ?? ""),
+    platform: String(player.platform ?? ""),
+    profileIconId: player.profileIconId ?? null,
+    summonerLevel: player.summonerLevel ?? null,
+    solo: player.solo ?? null,
+    flex: player.flex ?? null,
+  };
+}
+
 export async function enrichMatchParticipants(params: {
   participants: MatchParticipantSeed[];
   platform: string | null;
   trackedSelf?: TrackedSelfProfile | null;
   cacheOnly?: boolean;
+  /** cacheOnly: run stale-rank refreshes after the response (e.g. next/server `after`). */
+  scheduleStaleRefresh?: (task: () => Promise<void>) => void;
 }) {
-  const { participants, platform, trackedSelf, cacheOnly = false } = params;
+  const { participants, platform, trackedSelf, cacheOnly = false, scheduleStaleRefresh } = params;
+  const staleRefreshes: Array<() => Promise<void>> = [];
+  const firstViewDeadline = Date.now() + FIRST_VIEW_RANK_BUDGET_MS;
   const now = new Date();
   const puuids = Array.from(
     new Set(participants.map((participant) => normalizePuuid(participant.puuid)).filter(Boolean))
   );
 
-  const existingProfiles = await ParticipantProfile.find({ puuid: { $in: puuids } }).lean();
+  const [existingProfiles, trackedPlayers] = await Promise.all([
+    ParticipantProfile.find({ puuid: { $in: puuids } }).lean(),
+    // Tracked players already have ranks kept fresh by the refresh runners:
+    // use them for free instead of an empty cache or a Riot call.
+    Player.find(
+      { puuid: { $in: puuids } },
+      { puuid: 1, gameName: 1, tagLine: 1, platform: 1, profileIconId: 1, summonerLevel: 1, solo: 1, flex: 1 }
+    ).lean(),
+  ]);
   const profileMap = new Map(existingProfiles.map((profile) => [profile.puuid, profile]));
+  const trackedMap = new Map(
+    trackedPlayers
+      .filter((player) => player.puuid)
+      .map((player) => [String(player.puuid), player])
+  );
 
-  return runWithConcurrency(participants, 2, async (participant) => {
+  const results = await runWithConcurrency(participants, 2, async (participant) => {
     const puuid = normalizePuuid(participant.puuid);
     const existing = puuid ? profileMap.get(puuid) ?? null : null;
     const fallbackRiotId = splitRiotId(participant.riotId);
@@ -255,7 +335,14 @@ export async function enrichMatchParticipants(params: {
       return profileToOutput(participant, null, "none", true);
     }
 
-    if (trackedSelf && puuid === normalizePuuid(trackedSelf.puuid)) {
+    const tracked =
+      trackedSelf && puuid === normalizePuuid(trackedSelf.puuid)
+        ? trackedSelf
+        : trackedMap.get(puuid)
+          ? toTrackedProfile(trackedMap.get(puuid)!)
+          : null;
+    if (tracked) {
+      const trackedSelf = tracked;
       const selfProfile: ParticipantProfileDoc = {
         puuid,
         gameName: trackedSelf.gameName,
@@ -278,6 +365,29 @@ export async function enrichMatchParticipants(params: {
     }
 
     if (cacheOnly) {
+      if (
+        platform &&
+        scheduleStaleRefresh &&
+        (!existing || cacheIsStale(existing, now)) &&
+        !inFlightRankRefresh.has(puuid)
+      ) {
+        inFlightRankRefresh.add(puuid);
+        const pending = refreshParticipantRank(
+          puuid,
+          platform,
+          existing,
+          fallbackRiotId.gameName,
+          fallbackRiotId.tagLine
+        ).finally(() => inFlightRankRefresh.delete(puuid));
+        pending.catch(() => undefined);
+        // Let the response wait briefly only for players we have never seen;
+        // stale-but-cached ranks show now and refresh after the response.
+        if (!existing) {
+          const fresh = await settleWithin(pending, firstViewDeadline - Date.now());
+          if (fresh) return profileToOutput(participant, fresh, "live", false);
+        }
+        staleRefreshes.push(() => pending.then(() => undefined, () => undefined));
+      }
       return existing
         ? profileToOutput(participant, existing, "cache", cacheIsStale(existing, now))
         : profileToOutput(participant, null, "none", true);
@@ -332,4 +442,11 @@ export async function enrichMatchParticipants(params: {
     await upsertParticipantProfile(puuid, seededProfile);
     return profileToOutput(participant, seededProfile, "none", true);
   });
+
+  if (staleRefreshes.length > 0 && scheduleStaleRefresh) {
+    scheduleStaleRefresh(async () => {
+      await runWithConcurrency(staleRefreshes, 2, (task) => task());
+    });
+  }
+  return results;
 }

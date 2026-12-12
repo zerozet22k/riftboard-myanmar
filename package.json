@@ -16,6 +16,7 @@
     "env:check:ci": "node scripts/env-schema.mjs check-example",
     "test:env": "node --test scripts/tests/env-schema.test.mjs",
     "test:riot-identity": "node --test scripts/tests/riot-key-scope.test.mjs scripts/tests/riot-identity-policy.test.mjs",
+    "test:refresh-schedule": "node --test scripts/tests/refresh-schedule.test.mjs",
     "typecheck": "tsc --noEmit --incremental false",
     "cleanup:matches": "node scripts/cleanup-match-storage.mjs",
     "discord:register": "node scripts/register-discord.mjs",

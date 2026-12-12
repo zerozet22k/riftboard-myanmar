@@ -3,6 +3,93 @@ using MongoDB.Bson;
 
 var failures = new List<string>();
 
+var defaultConfig = new AgentConfig().Normalize();
+if (defaultConfig.RankJob.IntervalSec != 300 || defaultConfig.TftJob.IntervalSec != 600)
+{
+    failures.Add("refresh defaults: rank should run every five minutes and TFT every ten");
+}
+if (defaultConfig.LiveJob.IntervalSec != 900)
+{
+    failures.Add("refresh defaults: live checks should remain every fifteen minutes");
+}
+if (new JobConfig { IntervalSec = 60 }.Normalize().IntervalSec != 300)
+{
+    failures.Add("refresh minimum: rank should clamp to five minutes");
+}
+if (new JobConfig { IntervalSec = 60 }.NormalizeTftJob().IntervalSec != 600)
+{
+    failures.Add("refresh minimum: TFT should clamp to ten minutes");
+}
+if (new JobConfig { IntervalSec = 60 }.NormalizeLiveJob().IntervalSec != 900)
+{
+    failures.Add("refresh minimum: live checks should clamp to fifteen minutes");
+}
+if (CSharpRefreshService.ExtraDirectDelayMs(1300) != 0 ||
+    CSharpRefreshService.ExtraDirectDelayMs(2000) != 700)
+{
+    failures.Add("direct pacing: add only delay beyond the Riot request gate");
+}
+if (!CSharpRefreshService.HasCachedLolMatchDetail(new BsonDocument
+    {
+        ["raw"] = new BsonDocument("info", new BsonDocument("participants", new BsonArray())),
+    }))
+{
+    failures.Add("LoL cache: a complete raw match should be reused");
+}
+if (CSharpRefreshService.HasCachedLolMatchDetail(new BsonDocument
+    {
+        ["raw"] = new BsonDocument("info", new BsonDocument()),
+    }))
+{
+    failures.Add("LoL cache: incomplete raw detail should be fetched again");
+}
+if (CSharpRefreshService.HasCachedLolMatchDetail(new BsonDocument
+    {
+        ["raw"] = BsonNull.Value,
+    }))
+{
+    failures.Add("LoL cache: null raw detail should be fetched again");
+}
+var scheduleNow = new DateTime(2026, 12, 13, 0, 0, 0, DateTimeKind.Utc);
+if (ActivityRefreshSchedule.IntervalFor(3, 3) != TimeSpan.FromMinutes(10) ||
+    ActivityRefreshSchedule.IntervalFor(1, 1) != TimeSpan.FromMinutes(30) ||
+    ActivityRefreshSchedule.IntervalFor(0, 3) != TimeSpan.FromMinutes(30) ||
+    ActivityRefreshSchedule.IntervalFor(0, 1) != TimeSpan.FromMinutes(90) ||
+    ActivityRefreshSchedule.IntervalFor(0, 0) != TimeSpan.FromHours(6))
+{
+    failures.Add("activity schedule: wrong refresh interval for recent game counts");
+}
+if (ActivityRefreshSchedule.DueScore(scheduleNow.AddMinutes(-9), 3, 3, scheduleNow) >= 1 ||
+    ActivityRefreshSchedule.DueScore(scheduleNow.AddMinutes(-10), 3, 3, scheduleNow) < 1 ||
+    ActivityRefreshSchedule.DueScore(scheduleNow.AddHours(-6), 0, 0, scheduleNow) < 1)
+{
+    failures.Add("activity schedule: the due boundary is incorrect");
+}
+if (ActivityRefreshSchedule.DueScore(null, 0, 0, scheduleNow) != double.MaxValue)
+{
+    failures.Add("activity schedule: a never-refreshed player should be due first");
+}
+if (ActivityRefreshSchedule.DueScore(scheduleNow.AddHours(-8), 0, 0, scheduleNow) <=
+    ActivityRefreshSchedule.DueScore(scheduleNow.AddMinutes(-12), 3, 3, scheduleNow))
+{
+    failures.Add("activity schedule: an overdue quiet player should outrank a recently active player");
+}
+if (ActivityRefreshSchedule.PlayerScore(
+        scheduleNow.AddMinutes(-5), scheduleNow.AddMinutes(-40), true, 3, 3, scheduleNow) < 1)
+{
+    failures.Add("activity schedule: stale match sync should make a fresh rank due");
+}
+if (ActivityRefreshSchedule.PlayerScore(
+        scheduleNow.AddMinutes(-5), null, false, 3, 3, scheduleNow) >= 1)
+{
+    failures.Add("activity schedule: disabled match sync should not make a fresh rank due");
+}
+if (ActivityRefreshSchedule.PlayerScore(
+        scheduleNow.AddMinutes(-5), null, true, 3, 3, scheduleNow) >= 1)
+{
+    failures.Add("activity schedule: a missing match date should fall back to the recent rank date");
+}
+
 Check(
     "player not found",
     RefreshErrorClassifier.Classify(
@@ -312,7 +399,7 @@ if (failures.Count > 0)
     return 1;
 }
 
-Console.WriteLine("RiftBoard tray smoke tests passed (26 checks).");
+Console.WriteLine("RiftBoard tray smoke tests passed (42 checks).");
 return 0;
 
 void Check(

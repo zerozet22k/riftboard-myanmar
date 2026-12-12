@@ -111,6 +111,13 @@ cooldown-protected and intentionally small. All server-side Riot calls share a p
 `Retry-After`, and stop the current batch after a `429` response. Cron routes also share one database
 lease, so leaderboard, TFT, live-game, admin, and public refresh work cannot pile up.
 
+The host tray checks for due rank profiles every five minutes, with a maximum of five players per
+pass. Recent saved matches set the refresh window: three or more games in the past day use 30
+minutes; one game in the past day or three in the past week use 90 minutes; one game in the past
+week uses three hours; quiet players use six hours. Overdue quiet players still receive turns, and
+owner-requested rank updates take priority. The web cron uses the same rank selection policy as a
+fallback.
+
 The defaults in `.env.example` are sized conservatively for a personal Riot key:
 
 - `5` players per leaderboard/TFT pass

@@ -521,7 +521,7 @@ internal sealed class SettingsForm : Form
         jobsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
         jobsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
 
-        var rankJob = CreateJobPanel("Rank / LoL", "Direct Riot API + MongoDB", new Padding(0, 0, 8, 0), 10);
+        var rankJob = CreateJobPanel("Rank / LoL", "Direct Riot API + MongoDB", new Padding(0, 0, 8, 0), ActivityRefreshSchedule.MinimumIntervalMinutes(RefreshJob.Rank, _config.CronOnly));
         _rankStatusLabel = rankJob.Status;
         _rankLastLabel = rankJob.Last;
         _rankEnabledBox = rankJob.Enabled;
@@ -535,7 +535,7 @@ internal sealed class SettingsForm : Form
         rankJob.Settings.SetColumnSpan(_rankMatchesBox, 2);
         jobsGrid.Controls.Add(rankJob.Panel, 0, 0);
 
-        var tftJob = CreateJobPanel("TFT Matches", "Direct Riot API + MongoDB", new Padding(4, 0, 4, 0), 10);
+        var tftJob = CreateJobPanel("TFT Matches", "Direct Riot API + MongoDB", new Padding(4, 0, 4, 0), ActivityRefreshSchedule.MinimumIntervalMinutes(RefreshJob.Tft, _config.CronOnly));
         _tftStatusLabel = tftJob.Status;
         _tftLastLabel = tftJob.Last;
         _tftEnabledBox = tftJob.Enabled;
@@ -546,7 +546,7 @@ internal sealed class SettingsForm : Form
         _tftHintLabel = tftJob.Hint;
         jobsGrid.Controls.Add(tftJob.Panel, 1, 0);
 
-        var liveJob = CreateJobPanel("Live Games", "Spectator API + Discord channel", new Padding(8, 0, 0, 0), 15);
+        var liveJob = CreateJobPanel("Live Games", "Spectator API + Discord channel", new Padding(8, 0, 0, 0), ActivityRefreshSchedule.MinimumIntervalMinutes(RefreshJob.Live, _config.CronOnly));
         _liveStatusLabel = liveJob.Status;
         _liveLastLabel = liveJob.Last;
         _liveEnabledBox = liveJob.Enabled;
@@ -1267,6 +1267,7 @@ internal sealed class RefreshLoop
             var delay = ComputeNextDelay(
                 job,
                 jobConfig,
+                config.CronOnly,
                 elapsed,
                 failureInfo,
                 retryAfterMs);
@@ -1360,6 +1361,7 @@ internal sealed class RefreshLoop
     private TimeSpan ComputeNextDelay(
         RefreshJob job,
         JobConfig jobConfig,
+        bool cronOnly,
         TimeSpan elapsed,
         RefreshFailureInfo? failure,
         int? retryAfterMs)
@@ -1368,7 +1370,7 @@ internal sealed class RefreshLoop
         // never turn into a one-second catch-up loop that immediately spends the
         // Riot quota again.
         _ = elapsed;
-        var minimumIntervalSeconds = job == RefreshJob.Live ? 15 * 60 : 10 * 60;
+        var minimumIntervalSeconds = ActivityRefreshSchedule.MinimumIntervalMinutes(job, cronOnly) * 60;
         var normalDelay = TimeSpan.FromSeconds(Math.Max(minimumIntervalSeconds, jobConfig.IntervalSec));
 
         if (failure is null || failure.BaseBackoffMinutes <= 0)
@@ -2234,8 +2236,7 @@ internal sealed class CSharpRefreshService
 
             // User-requested rank updates are durable and may belong to a linked
             // account that is not on the public leaderboard. Drain those first,
-            // oldest request first, then use the remaining batch capacity for
-            // the stalest approved rank snapshots.
+            // oldest request first, then use activity to select due approved players.
             var queuedPlayers = await _players
                 .Find(queuedRankRefresh)
                 .Sort(Builders<BsonDocument>.Sort.Ascending("rankRefresh.requestedAt").Ascending("updatedAt"))
@@ -2261,27 +2262,11 @@ internal sealed class CSharpRefreshService
                     );
                 }
 
-                var rankSortParts = new List<SortDefinition<BsonDocument>>
-                {
-                    Builders<BsonDocument>.Sort.Ascending("solo.fetchedAt"),
-                    Builders<BsonDocument>.Sort.Ascending("flex.fetchedAt"),
-                };
-                if (config.SyncMatches && config.MatchBackfillCount > 0)
-                {
-                    rankSortParts.Add(Builders<BsonDocument>.Sort.Ascending("matchSync.backfillLastSyncAt"));
-                }
-                if (config.SyncMatches)
-                {
-                    rankSortParts.Add(Builders<BsonDocument>.Sort.Ascending("matchSync.lastSyncAt"));
-                }
-                rankSortParts.Add(Builders<BsonDocument>.Sort.Ascending("lastRefreshAt"));
-                rankSortParts.Add(Builders<BsonDocument>.Sort.Ascending("updatedAt"));
-
-                var regularPlayers = await _players
-                    .Find(regularFilter)
-                    .Sort(Builders<BsonDocument>.Sort.Combine(rankSortParts))
-                    .Limit(remaining)
-                    .ToListAsync(cancellationToken);
+                var regularPlayers = await SelectDueRankPlayersAsync(
+                    regularFilter,
+                    remaining,
+                    config,
+                    cancellationToken);
                 players.AddRange(regularPlayers);
             }
         }
@@ -2328,9 +2313,12 @@ internal sealed class CSharpRefreshService
                     Name = PlayerRiotId(player),
                     Status = "ok",
                 });
-                if (config.DelayMs > 0)
+                // The Riot gate already waits after the last request in this
+                // player. Only add the configured spacing beyond that wait.
+                var extraDelayMs = ExtraDirectDelayMs(config.DelayMs);
+                if (extraDelayMs > 0)
                 {
-                    await Task.Delay(config.DelayMs, cancellationToken);
+                    await Task.Delay(extraDelayMs, cancellationToken);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -2386,6 +2374,108 @@ internal sealed class CSharpRefreshService
 
         return result;
     }
+
+    private async Task<List<BsonDocument>> SelectDueRankPlayersAsync(
+        FilterDefinition<BsonDocument> regularFilter,
+        int limit,
+        JobConfig config,
+        CancellationToken cancellationToken)
+    {
+        var projection = Builders<BsonDocument>.Projection
+            .Include("_id")
+            .Include("solo.fetchedAt")
+            .Include("flex.fetchedAt")
+            .Include("lastRefreshAt")
+            .Include("matchSync.enabled")
+            .Include("matchSync.lastSyncAt");
+        var candidates = await _players
+            .Find(regularFilter)
+            .Project(projection)
+            .ToListAsync(cancellationToken);
+        if (candidates.Count == 0)
+        {
+            return [];
+        }
+
+        var now = DateTime.UtcNow;
+        var dayAgoMs = new DateTimeOffset(now.AddDays(-1)).ToUnixTimeMilliseconds();
+        var weekAgoMs = new DateTimeOffset(now.AddDays(-7)).ToUnixTimeMilliseconds();
+        var candidateIds = candidates.Select(player => player["_id"].AsObjectId).ToList();
+        // The player-match index starts with playerId and gameCreation. Aggregate
+        // recent counts in MongoDB without loading match summaries or raw details.
+        var activity = await _playerMatches.Aggregate<BsonDocument>(new BsonDocument[]
+        {
+            new BsonDocument("$match", new BsonDocument
+            {
+                ["playerId"] = new BsonDocument("$in", new BsonArray(candidateIds)),
+                ["gameCreation"] = new BsonDocument("$gte", weekAgoMs),
+            }),
+            new BsonDocument("$group", new BsonDocument
+            {
+                ["_id"] = "$playerId",
+                ["games24h"] = new BsonDocument("$sum", new BsonDocument("$cond", new BsonArray
+                {
+                    new BsonDocument("$gte", new BsonArray { "$gameCreation", dayAgoMs }),
+                    1,
+                    0,
+                })),
+                ["games7d"] = new BsonDocument("$sum", 1),
+            }),
+        }).ToListAsync(cancellationToken);
+        var activityByPlayer = activity.ToDictionary(
+            row => row["_id"].AsObjectId,
+            row => (Games24h: row["games24h"].ToInt32(), Games7d: row["games7d"].ToInt32()));
+
+        var selectedIds = candidates
+            .Select(player =>
+            {
+                var id = player["_id"].AsObjectId;
+                var counts = activityByPlayer.GetValueOrDefault(id);
+                var soloAt = NestedDateTimeValue(player, "solo", "fetchedAt");
+                var flexAt = NestedDateTimeValue(player, "flex", "fetchedAt");
+                var rankAt = LatestDate(soloAt, flexAt) ?? DateTimeValue(player, "lastRefreshAt");
+                var syncMatches = config.SyncMatches &&
+                    NestedBooleanValue(player, "matchSync", "enabled") is not false;
+                var score = ActivityRefreshSchedule.PlayerScore(
+                    rankAt,
+                    NestedDateTimeValue(player, "matchSync", "lastSyncAt"),
+                    syncMatches,
+                    counts.Games24h,
+                    counts.Games7d,
+                    now);
+                return (Id: id, Score: score);
+            })
+            .Where(candidate => config.Force || candidate.Score >= 1)
+            .OrderByDescending(candidate => candidate.Score)
+            .ThenBy(candidate => candidate.Id.ToString(), StringComparer.Ordinal)
+            .Take(limit)
+            .Select(candidate => candidate.Id)
+            .ToList();
+        if (selectedIds.Count == 0)
+        {
+            return [];
+        }
+
+        var selected = await _players
+            .Find(Builders<BsonDocument>.Filter.In("_id", selectedIds))
+            .ToListAsync(cancellationToken);
+        var byId = selected.ToDictionary(player => player["_id"].AsObjectId);
+        return selectedIds
+            .Where(byId.ContainsKey)
+            .Select(id => byId[id])
+            .ToList();
+    }
+
+    private static DateTime? DateTimeValue(BsonDocument player, string key) =>
+        player.TryGetValue(key, out var value) && value.IsBsonDateTime
+            ? value.AsBsonDateTime.ToUniversalTime()
+            : null;
+
+    private static DateTime? LatestDate(DateTime? first, DateTime? second) =>
+        first is null ? second : second is null ? first : first > second ? first : second;
+
+    internal static int ExtraDirectDelayMs(int configuredDelayMs) =>
+        Math.Max(0, configuredDelayMs - RiotRequestSpacingMs);
 
     public async Task SendTestLivePostAsync(CancellationToken cancellationToken)
     {
@@ -3313,10 +3403,9 @@ internal sealed class CSharpRefreshService
                 .FirstOrDefaultAsync(cancellationToken);
 
             JsonElement match;
-            if (cached is not null && cached.TryGetValue("raw", out var raw) && raw.IsBsonDocument)
+            if (HasCachedLolMatchDetail(cached))
             {
-                match = JsonDocument.Parse(raw.AsBsonDocument.ToJson()).RootElement.Clone();
-                await StoreLolMatchDetailAsync(matchId, matchRegion, match, now, cancellationToken);
+                match = JsonDocument.Parse(cached!["raw"].AsBsonDocument.ToJson()).RootElement.Clone();
             }
             else
             {
@@ -3350,6 +3439,19 @@ internal sealed class CSharpRefreshService
         return saved;
     }
 
+    internal static bool HasCachedLolMatchDetail(BsonDocument? cached)
+    {
+        if (cached is null || !cached.TryGetValue("raw", out var raw) || !raw.IsBsonDocument)
+        {
+            return false;
+        }
+
+        return raw.AsBsonDocument.TryGetValue("info", out var info) &&
+               info.IsBsonDocument &&
+               info.AsBsonDocument.TryGetValue("participants", out var participants) &&
+               participants.IsBsonArray;
+    }
+
     private async Task StoreLolMatchDetailAsync(string matchId, string matchRegion, JsonElement match, DateTime now, CancellationToken cancellationToken)
     {
         if (!match.TryGetProperty("info", out var info)) return;
@@ -3362,7 +3464,7 @@ internal sealed class CSharpRefreshService
                 Builders<BsonDocument>.Update.Set("queueId", BsonIntOrNull(info, "queueId")),
                 Builders<BsonDocument>.Update.Set("gameCreation", BsonLongOrNull(info, "gameCreation")),
                 Builders<BsonDocument>.Update.Set("gameDuration", BsonLongOrNull(info, "gameDuration")),
-                Builders<BsonDocument>.Update.Set("raw", BsonDocument.Parse(match.GetRawText())),
+                Builders<BsonDocument>.Update.Set("raw", MatchSlim.SlimLolMatchRaw(BsonDocument.Parse(match.GetRawText()))),
                 Builders<BsonDocument>.Update.Set("detailStoredAt", now),
                 Builders<BsonDocument>.Update.Set("fetchedAt", now)),
             new UpdateOptions { IsUpsert = true },
@@ -6846,6 +6948,89 @@ internal sealed class SingleInstanceGuard : IDisposable
     }
 }
 
+// Mirrors src/lib/matchSlim.mjs: drop Riot's unused per-player `challenges`
+// (about half of each stored match) except a few role-scoring stats.
+internal static class MatchSlim
+{
+    internal static readonly string[] KeptChallengeKeys =
+    [
+        "kda", "killParticipation", "damagePerMinute", "goldPerMinute",
+        "teamDamagePercentage", "damageTakenOnTeamPercentage", "visionScorePerMinute",
+        "controlWardsPlaced", "wardTakedowns", "soloKills",
+        "effectiveHealAndShielding", "saveAllyFromDeath",
+    ];
+
+    internal static BsonDocument SlimLolMatchRaw(BsonDocument raw)
+    {
+        if (!raw.TryGetValue("info", out var info) || !info.IsBsonDocument ||
+            !info.AsBsonDocument.TryGetValue("participants", out var participants) || !participants.IsBsonArray)
+        {
+            return raw;
+        }
+
+        foreach (var value in participants.AsBsonArray)
+        {
+            if (!value.IsBsonDocument) continue;
+            var participant = value.AsBsonDocument;
+            participant.Remove("missions");
+            if (participant.TryGetValue("challenges", out var challenges) && challenges.IsBsonDocument)
+            {
+                var kept = new BsonDocument();
+                foreach (var key in KeptChallengeKeys)
+                {
+                    if (challenges.AsBsonDocument.TryGetValue(key, out var stat)) kept[key] = stat;
+                }
+                participant["challenges"] = kept;
+            }
+        }
+        return raw;
+    }
+}
+
+internal static class ActivityRefreshSchedule
+{
+    // Cron-only community runners share the website's Riot key, so they keep the
+    // gentle floors. Host mode is the owner's own PC with direct Mongo/Riot
+    // access and can poll faster; due-player selection still limits Riot load.
+    internal static int MinimumIntervalMinutes(RefreshJob job, bool cronOnly) => job switch
+    {
+        RefreshJob.Rank => cronOnly ? 5 : 1,
+        RefreshJob.Tft => cronOnly ? 10 : 2,
+        _ => cronOnly ? 15 : 3,
+    };
+
+    internal static TimeSpan IntervalFor(int games24h, int games7d)
+    {
+        // Direct host mode only. Busy players come back every 10 minutes; a
+        // refresh with no new games costs ~2 Riot calls (league + match ids).
+        if (games24h >= 3) return TimeSpan.FromMinutes(10);
+        if (games24h >= 1 || games7d >= 3) return TimeSpan.FromMinutes(30);
+        if (games7d >= 1) return TimeSpan.FromMinutes(90);
+        return TimeSpan.FromHours(6);
+    }
+
+    internal static double DueScore(DateTime? lastFetchedAt, int games24h, int games7d, DateTime now)
+    {
+        if (lastFetchedAt is null) return double.MaxValue;
+        return Math.Max(0, (now - lastFetchedAt.Value).TotalMilliseconds) /
+               IntervalFor(games24h, games7d).TotalMilliseconds;
+    }
+
+    internal static double PlayerScore(
+        DateTime? rankFetchedAt,
+        DateTime? matchSyncedAt,
+        bool syncMatches,
+        int games24h,
+        int games7d,
+        DateTime now)
+    {
+        var rankScore = DueScore(rankFetchedAt, games24h, games7d, now);
+        return syncMatches
+            ? Math.Max(rankScore, DueScore(matchSyncedAt ?? rankFetchedAt, games24h, games7d, now))
+            : rankScore;
+    }
+}
+
 internal sealed class AgentConfig
 {
     public bool CronOnly { get; init; }
@@ -6853,7 +7038,7 @@ internal sealed class AgentConfig
     public string CronToken { get; init; } = "";
     public string LocalAppUrl { get; init; } = "http://127.0.0.1:43117";
     public JobConfig RankJob { get; init; } = new() { SyncMatches = true, SyncTftMatches = false };
-    public JobConfig TftJob { get; init; } = new() { SyncMatches = false, SyncTftMatches = true };
+    public JobConfig TftJob { get; init; } = new() { IntervalSec = 600, SyncMatches = false, SyncTftMatches = true };
     public JobConfig LiveJob { get; init; } = new() { IntervalSec = 900, Limit = 5, DelayMs = 2500, SyncMatches = false, SyncTftMatches = false, MatchesCount = 1, MatchBackfillCount = 0 };
     public int StartupTimeoutSec { get; init; } = 120;
 
@@ -6866,7 +7051,7 @@ internal sealed class AgentConfig
             CronToken = CronToken?.Trim() ?? "",
             LocalAppUrl = NormalizeLocalAppUrl(LocalAppUrl),
             RankJob = RankJob.Normalize() with { SyncTftMatches = false },
-            TftJob = TftJob.Normalize() with { SyncMatches = false, SyncTftMatches = true },
+            TftJob = TftJob.NormalizeTftJob() with { SyncMatches = false, SyncTftMatches = true },
             LiveJob = LiveJob.NormalizeLiveJob() with { SyncMatches = false, SyncTftMatches = false, MatchesCount = 1 },
             StartupTimeoutSec = Math.Max(10, Math.Min(1800, StartupTimeoutSec)),
         };
@@ -6941,7 +7126,7 @@ internal sealed record JobConfig
     public bool Enabled { get; init; } = true;
     public int Limit { get; init; } = 5;
     public int DelayMs { get; init; } = 1300;
-    public int IntervalSec { get; init; } = 600;
+    public int IntervalSec { get; init; } = 300;
     public int? CooldownMs { get; init; }
     public bool Force { get; init; }
     public bool SyncMatches { get; init; } = true;
@@ -6955,7 +7140,7 @@ internal sealed record JobConfig
         {
             Limit = Math.Max(1, Math.Min(200, Limit)),
             DelayMs = Math.Max(0, Math.Min(5000, DelayMs)),
-            IntervalSec = Math.Max(10 * 60, Math.Min(24 * 60 * 60, IntervalSec)),
+            IntervalSec = Math.Max(5 * 60, Math.Min(24 * 60 * 60, IntervalSec)),
             CooldownMs = CooldownMs is null ? null : Math.Max(0, Math.Min(60 * 60 * 1000, CooldownMs.Value)),
             MatchesCount = Math.Max(1, Math.Min(100, MatchesCount)),
             MatchBackfillCount = Math.Max(0, Math.Min(100, MatchBackfillCount)),
@@ -6971,6 +7156,14 @@ internal sealed record JobConfig
             IntervalSec = Math.Max(15 * 60, Math.Min(24 * 60 * 60, IntervalSec)),
             MatchesCount = 1,
             MatchBackfillCount = 0,
+        };
+    }
+
+    public JobConfig NormalizeTftJob()
+    {
+        return Normalize() with
+        {
+            IntervalSec = Math.Max(10 * 60, Math.Min(24 * 60 * 60, IntervalSec)),
         };
     }
 }

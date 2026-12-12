@@ -7,7 +7,7 @@
     "enabled": true,
     "limit": 5,
     "delayMs": 1300,
-    "intervalSec": 600,
+    "intervalSec": 300,
     "cooldownMs": null,
     "force": false,
     "syncMatches": true,

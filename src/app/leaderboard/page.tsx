@@ -173,9 +173,9 @@ function laneLabel(lane?: string | null) {
   const normalized = String(lane ?? "").trim().toUpperCase();
   if (normalized === "TOP") return "Top";
   if (normalized === "JUNGLE") return "Jungle";
-  if (normalized === "MIDDLE") return "Mid";
-  if (normalized === "BOTTOM") return "Bot";
-  if (normalized === "UTILITY") return "Support";
+  if (normalized === "MIDDLE" || normalized === "MID") return "Mid";
+  if (normalized === "BOTTOM" || normalized === "BOT") return "Bot";
+  if (normalized === "UTILITY" || normalized === "SUP" || normalized === "SUPPORT") return "Support";
   return null;
 }
 

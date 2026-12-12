@@ -343,7 +343,8 @@ function recentQueueSummary(matches: MatchDoc[], queueId: number): RecentQueueSu
   let kdaTotal = 0;
 
   for (const match of window) {
-    const role = String(match.teamPosition ?? "").toUpperCase();
+    const rawRole = String(match.teamPosition ?? "").trim().toUpperCase();
+    const role = rawRole === "MID" ? "MIDDLE" : rawRole === "BOT" ? "BOTTOM" : rawRole === "SUP" || rawRole === "SUPPORT" ? "UTILITY" : rawRole;
     if (role && role !== "NONE" && role !== "INVALID") {
       const current = roleMap.get(role) ?? { games: 0, wins: 0 };
       current.games += 1;
