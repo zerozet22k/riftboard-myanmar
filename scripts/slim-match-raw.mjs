@@ -14,7 +14,9 @@ const env = Object.fromEntries(
     .filter(Boolean)
     .map((m) => [m[1], m[2].trim().replace(/^"|"$/g, "")])
 );
-if (process.env.MONGO_DNS_SERVERS !== "system") dns.setServers(["1.1.1.1", "8.8.8.8"]);
+const dnsServers = (process.env.MONGODB_DNS_SERVERS || env.MONGODB_DNS_SERVERS || "1.1.1.1,8.8.8.8")
+  .split(",").map((server) => server.trim()).filter(Boolean);
+if (dnsServers.length) dns.setServers(dnsServers);
 
 const client = new MongoClient(env.MONGODB_URI);
 await client.connect();

@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { NextRequest, NextResponse, after } from "next/server";
 import { dbConnect } from "@/lib/mongodb";
+import { hydrateTrackedPlayerMatchesFromRaw } from "@/lib/lolMatchHydration";
 import { enrichMatchParticipants } from "@/lib/participantProfiles";
 import { buildPlayerLookupQuery } from "@/lib/playerIdentity";
 import { Match } from "@/models/match";
@@ -318,6 +319,16 @@ export async function GET(
         { status: 404 }
       );
     }
+
+    // Older games can be missing from a duo partner's history; adding the rows
+    // from the stored match costs no Riot calls.
+    after(() =>
+      hydrateTrackedPlayerMatchesFromRaw({
+        matchId: String(matchDoc.matchId),
+        region: safeStr(matchDoc.region) ?? "",
+        raw: matchDoc.raw as Parameters<typeof hydrateTrackedPlayerMatchesFromRaw>[0]["raw"],
+      }).catch(() => undefined)
+    );
 
     const participantsRaw = Array.isArray(info.participants) ? info.participants : [];
     const participants = participantsRaw.map((participant) => participantSummary(participant, mePuuidLower));

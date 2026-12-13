@@ -48,6 +48,8 @@ export type EnrichedMatchParticipant = MatchParticipantSeed & {
   lastRankFetchAt: string | null;
   rankSource: "self" | "live" | "cache" | "none";
   rankStale: boolean;
+  /** RiftBoard profile path when this participant is a tracked player. */
+  riftboardPath: string | null;
 };
 
 type TrackedSelfProfile = {
@@ -151,6 +153,10 @@ function profileToOutput(
     lastRankFetchAt: isoOrNull(profile?.lastRankFetchAt),
     rankSource,
     rankStale,
+    riftboardPath:
+      rankSource === "self" && gameName && tagLine
+        ? `/p/${encodeURIComponent(gameName)}/${encodeURIComponent(tagLine.toLowerCase())}`
+        : null,
   };
 }
 

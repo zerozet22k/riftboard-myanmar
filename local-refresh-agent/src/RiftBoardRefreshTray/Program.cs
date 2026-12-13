@@ -2400,6 +2400,7 @@ internal sealed class CSharpRefreshService
         var now = DateTime.UtcNow;
         var dayAgoMs = new DateTimeOffset(now.AddDays(-1)).ToUnixTimeMilliseconds();
         var weekAgoMs = new DateTimeOffset(now.AddDays(-7)).ToUnixTimeMilliseconds();
+        var monthAgoMs = new DateTimeOffset(now.AddDays(-30)).ToUnixTimeMilliseconds();
         var candidateIds = candidates.Select(player => player["_id"].AsObjectId).ToList();
         // The player-match index starts with playerId and gameCreation. Aggregate
         // recent counts in MongoDB without loading match summaries or raw details.
@@ -2408,7 +2409,7 @@ internal sealed class CSharpRefreshService
             new BsonDocument("$match", new BsonDocument
             {
                 ["playerId"] = new BsonDocument("$in", new BsonArray(candidateIds)),
-                ["gameCreation"] = new BsonDocument("$gte", weekAgoMs),
+                ["gameCreation"] = new BsonDocument("$gte", monthAgoMs),
             }),
             new BsonDocument("$group", new BsonDocument
             {
@@ -2419,12 +2420,18 @@ internal sealed class CSharpRefreshService
                     1,
                     0,
                 })),
-                ["games7d"] = new BsonDocument("$sum", 1),
+                ["games7d"] = new BsonDocument("$sum", new BsonDocument("$cond", new BsonArray
+                {
+                    new BsonDocument("$gte", new BsonArray { "$gameCreation", weekAgoMs }),
+                    1,
+                    0,
+                })),
+                ["games30d"] = new BsonDocument("$sum", 1),
             }),
         }).ToListAsync(cancellationToken);
         var activityByPlayer = activity.ToDictionary(
             row => row["_id"].AsObjectId,
-            row => (Games24h: row["games24h"].ToInt32(), Games7d: row["games7d"].ToInt32()));
+            row => (Games24h: row["games24h"].ToInt32(), Games7d: row["games7d"].ToInt32(), Games30d: row["games30d"].ToInt32()));
 
         var selectedIds = candidates
             .Select(player =>
@@ -2442,7 +2449,8 @@ internal sealed class CSharpRefreshService
                     syncMatches,
                     counts.Games24h,
                     counts.Games7d,
-                    now);
+                    now,
+                    counts.Games30d);
                 return (Id: id, Score: score);
             })
             .Where(candidate => config.Force || candidate.Score >= 1)
@@ -2863,10 +2871,20 @@ internal sealed class CSharpRefreshService
     private async Task<bool> TryAcquireRiotRefreshLeaseAsync(string owner, CancellationToken cancellationToken)
     {
         var now = DateTime.UtcNow;
-        var filter =
-            Builders<BsonDocument>.Filter.Eq("_id", RiotRefreshLeaseId) &
-            (Builders<BsonDocument>.Filter.Lte("leaseUntil", now) |
-             Builders<BsonDocument>.Filter.Exists("leaseUntil", false));
+        var expired =
+            Builders<BsonDocument>.Filter.Lte("leaseUntil", now) |
+            Builders<BsonDocument>.Filter.Exists("leaseUntil", false);
+        // A tray on this PC that was killed mid-run cannot release its lease;
+        // take it over instead of waiting out the full lease duration.
+        var current = await _schedulerLeases
+            .Find(Builders<BsonDocument>.Filter.Eq("_id", RiotRefreshLeaseId))
+            .FirstOrDefaultAsync(cancellationToken);
+        var currentOwner = current is null ? null : ReadString(current, "owner");
+        if (IsDeadLocalLeaseOwner(currentOwner))
+        {
+            expired |= Builders<BsonDocument>.Filter.Eq("owner", currentOwner);
+        }
+        var filter = Builders<BsonDocument>.Filter.Eq("_id", RiotRefreshLeaseId) & expired;
         var update = Builders<BsonDocument>.Update.Combine(
             Builders<BsonDocument>.Update.Set("owner", owner),
             Builders<BsonDocument>.Update.Set("leaseUntil", now.Add(RiotRefreshLeaseDuration)),
@@ -2894,6 +2912,30 @@ internal sealed class CSharpRefreshService
         catch (MongoWriteException ex) when (ex.WriteError?.Code == 11000)
         {
             return false;
+        }
+    }
+
+    internal static bool IsDeadLocalLeaseOwner(string? owner)
+    {
+        var parts = owner?.Split(':');
+        if (parts is null || parts.Length < 2 ||
+            !string.Equals(parts[0], Environment.MachineName, StringComparison.OrdinalIgnoreCase) ||
+            !int.TryParse(parts[1], out var pid) || pid == Environment.ProcessId)
+        {
+            return false;
+        }
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
         }
     }
 
@@ -3396,6 +3438,7 @@ internal sealed class CSharpRefreshService
     private async Task<int> SaveLolMatchesAsync(ObjectId playerId, string puuid, string matchRegion, IReadOnlyCollection<string> matchIds, DateTime now, CancellationToken cancellationToken)
     {
         var saved = 0;
+        var teammatesToPrune = new HashSet<ObjectId>();
         foreach (var matchId in matchIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal))
         {
             var cached = await _matches.Find(Builders<BsonDocument>.Filter.Eq("matchId", matchId))
@@ -3431,12 +3474,57 @@ internal sealed class CSharpRefreshService
                 new UpdateOptions { IsUpsert = true },
                 cancellationToken);
             saved++;
+
+            // Other tracked players in the same game (duo partners) get the row
+            // too: no extra Riot call, and their history stops missing shared games.
+            await SaveTrackedTeammateRowsAsync(playerId, matchId, matchRegion, match, now, teammatesToPrune, cancellationToken);
         }
 
+        foreach (var teammateId in teammatesToPrune)
+        {
+            await PrunePlayerMatchesAsync(_playerMatches, teammateId, "gameCreation", cancellationToken);
+        }
         await PrunePlayerMatchesAsync(_playerMatches, playerId, "gameCreation", cancellationToken);
         await PruneUnreferencedMatchDetailsAsync(_matches, _playerMatches, cancellationToken);
 
         return saved;
+    }
+
+    private async Task SaveTrackedTeammateRowsAsync(
+        ObjectId playerId,
+        string matchId,
+        string matchRegion,
+        JsonElement match,
+        DateTime now,
+        HashSet<ObjectId> teammatesToPrune,
+        CancellationToken cancellationToken)
+    {
+        if (!match.TryGetProperty("info", out var info)) return;
+        var puuids = GetArray(info, "participants")
+            .Select(participant => GetString(participant, "puuid"))
+            .Where(puuid => !string.IsNullOrWhiteSpace(puuid))
+            .Select(puuid => (BsonValue)puuid!)
+            .ToList();
+        if (puuids.Count == 0) return;
+
+        var teammates = await _players
+            .Find(Builders<BsonDocument>.Filter.In("puuid", puuids) & Builders<BsonDocument>.Filter.Ne("_id", playerId))
+            .Project(Builders<BsonDocument>.Projection.Include("_id").Include("puuid"))
+            .ToListAsync(cancellationToken);
+        foreach (var teammate in teammates)
+        {
+            var teammateId = teammate["_id"].AsObjectId;
+            var teammatePuuid = ReadString(teammate, "puuid");
+            if (string.IsNullOrWhiteSpace(teammatePuuid)) continue;
+            var doc = ExtractLolPlayerMatch(teammateId, matchId, matchRegion, teammatePuuid, match, now);
+            if (doc is null) continue;
+            await _playerMatches.UpdateOneAsync(
+                Builders<BsonDocument>.Filter.Eq("playerId", teammateId) & Builders<BsonDocument>.Filter.Eq("matchId", matchId),
+                new BsonDocument { ["$set"] = doc },
+                new UpdateOptions { IsUpsert = true },
+                cancellationToken);
+            teammatesToPrune.Add(teammateId);
+        }
     }
 
     internal static bool HasCachedLolMatchDetail(BsonDocument? cached)
@@ -3851,6 +3939,55 @@ internal sealed class CSharpRefreshService
         };
     }
 
+    private IReadOnlyDictionary<int, double[]>? _championRoleStats;
+    private DateTimeOffset _championRoleStatsAt;
+
+    /// <summary>
+    /// Champion -> games per role (top, jungle, mid, bot, support) from stored
+    /// matches. Cached for 12 hours; one aggregation over the matches collection.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<int, double[]>> GetChampionRoleStatsAsync(CancellationToken cancellationToken)
+    {
+        if (_championRoleStats is not null && DateTimeOffset.UtcNow - _championRoleStatsAt < TimeSpan.FromHours(12))
+        {
+            return _championRoleStats;
+        }
+
+        try
+        {
+            var rows = await _matches.Aggregate<BsonDocument>(new BsonDocument[]
+            {
+                new("$project", new BsonDocument("p", "$raw.info.participants")),
+                new("$unwind", "$p"),
+                new("$match", new BsonDocument("p.teamPosition", new BsonDocument("$in", new BsonArray(LaneAssignment.RiotPositions)))),
+                new("$group", new BsonDocument
+                {
+                    ["_id"] = new BsonDocument { ["c"] = "$p.championId", ["r"] = "$p.teamPosition" },
+                    ["n"] = new BsonDocument("$sum", 1),
+                }),
+            }).ToListAsync(cancellationToken);
+            var stats = new Dictionary<int, double[]>();
+            foreach (var row in rows)
+            {
+                var id = row["_id"].AsBsonDocument;
+                if (!id["c"].IsNumeric) continue;
+                var role = Array.IndexOf(LaneAssignment.RiotPositions, id["r"].AsString);
+                if (role < 0) continue;
+                var champion = id["c"].ToInt32();
+                if (!stats.TryGetValue(champion, out var counts)) stats[champion] = counts = new double[5];
+                counts[role] += row["n"].ToDouble();
+            }
+            _championRoleStats = stats;
+            _championRoleStatsAt = DateTimeOffset.UtcNow;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _championRoleStats ??= new Dictionary<int, double[]>();
+            _championRoleStatsAt = DateTimeOffset.UtcNow - TimeSpan.FromHours(11);
+        }
+        return _championRoleStats;
+    }
+
     private async Task<LiveDiscordMessage> BuildLiveGameMessageAsync(
         string platform,
         JsonElement game,
@@ -3859,6 +3996,7 @@ internal sealed class CSharpRefreshService
         CancellationToken cancellationToken)
     {
         var championNames = await GetChampionNamesAsync(cancellationToken);
+        var championRoles = await GetChampionRoleStatsAsync(cancellationToken);
         var gameId = GetLong(game, "gameId") ?? 0;
         var queueId = GetInt(game, "gameQueueConfigId");
         var length = GetInt(game, "gameLength") ?? 0;
@@ -3928,7 +4066,7 @@ internal sealed class CSharpRefreshService
 
         var fields = new List<Dictionary<string, object?>>();
 
-        foreach (var team in BuildLiveTeamFields(participants, queueId, trackedTeamIds, trackedPuuids, ChampionLine, ChampionSummary))
+        foreach (var team in BuildLiveTeamFields(participants, queueId, trackedTeamIds, trackedPuuids, ChampionLine, ChampionSummary, championRoles))
         {
             fields.Add(team);
         }
@@ -3958,7 +4096,8 @@ internal sealed class CSharpRefreshService
         IReadOnlySet<int> trackedTeamIds,
         IReadOnlySet<string> trackedPuuids,
         Func<JsonElement, string> formatParticipant,
-        Func<JsonElement, string> formatCompactParticipant)
+        Func<JsonElement, string> formatCompactParticipant,
+        IReadOnlyDictionary<int, double[]> championRoles)
     {
         var isArena = queueId is 1700 or 1710 or 1750;
         var teams = participants
@@ -4012,8 +4151,22 @@ internal sealed class CSharpRefreshService
                          .Take(2))
             {
                 var teamParticipants = team.Select(item => item.Participant).ToList();
-                var lines = teamParticipants
-                    .Select((participant, index) => PrefixLaneEmoji(formatParticipant(participant), queueId, teamParticipants.Count, index))
+                // Spectator data has no lanes: infer them from Smite, summoner
+                // spells and how often each champion played each role in stored matches.
+                var withLanes = teamParticipants.Count == 5 && IsSummonersRiftQueue(queueId)
+                    ? teamParticipants
+                        .Zip(LaneAssignment.Assign(
+                            teamParticipants.Select(participant => new LanePick(
+                                GetInt(participant, "championId"),
+                                GetInt(participant, "spell1Id"),
+                                GetInt(participant, "spell2Id"))).ToList(),
+                            championRoles))
+                        .OrderBy(pair => pair.Second)
+                        .Select(pair => (Participant: pair.First, Lane: pair.Second))
+                        .ToList()
+                    : teamParticipants.Select(participant => (Participant: participant, Lane: -1)).ToList();
+                var lines = withLanes
+                    .Select(item => PrefixLaneEmoji(formatParticipant(item.Participant), item.Lane))
                     .Where(line => !string.IsNullOrWhiteSpace(line))
                     .ToList();
                 if (lines.Count == 0) continue;
@@ -4053,14 +4206,14 @@ internal sealed class CSharpRefreshService
         return isArena ? $"Team {ArenaTeamNumber(teamId)}" : $"Team {teamId}";
     }
 
-    private string PrefixLaneEmoji(string line, int? queueId, int teamSize, int index)
+    private string PrefixLaneEmoji(string line, int laneIndex)
     {
-        if (string.IsNullOrWhiteSpace(line) || teamSize != 5 || !IsSummonersRiftQueue(queueId))
+        if (string.IsNullOrWhiteSpace(line) || laneIndex < 0)
         {
             return line;
         }
 
-        var lane = index switch
+        var lane = laneIndex switch
         {
             0 => "top",
             1 => "jungle",
@@ -5675,12 +5828,20 @@ internal sealed class CSharpRefreshService
 
     private static int? GetInt(JsonElement json, string key)
     {
-        return json.ValueKind == JsonValueKind.Object && json.TryGetProperty(key, out var value) && value.TryGetInt32(out var n) ? n : null;
+        return GetLong(json, key) is { } n && n is >= int.MinValue and <= int.MaxValue ? (int)n : null;
     }
 
+    // Matches saved by the website store numbers as doubles, which BSON->JSON
+    // renders as "1797099229385.0". Accept integral doubles, or game dates are
+    // lost and the dateless rows get pruned as the "oldest" matches.
     private static long? GetLong(JsonElement json, string key)
     {
-        return json.ValueKind == JsonValueKind.Object && json.TryGetProperty(key, out var value) && value.TryGetInt64(out var n) ? n : null;
+        if (json.ValueKind != JsonValueKind.Object || !json.TryGetProperty(key, out var value) || value.ValueKind != JsonValueKind.Number)
+        {
+            return null;
+        }
+        if (value.TryGetInt64(out var n)) return n;
+        return value.TryGetDouble(out var d) && Math.Abs(d) < 9e15 && Math.Floor(d) == d ? (long)d : null;
     }
 
     private static BsonValue BsonStringOrNull(JsonElement json, string key)
@@ -6987,6 +7148,77 @@ internal static class MatchSlim
     }
 }
 
+internal readonly record struct LanePick(int? ChampionId, int? Spell1Id, int? Spell2Id);
+
+/// <summary>
+/// Assigns one lane per player (0 top, 1 jungle, 2 mid, 3 bot, 4 support) by
+/// trying all 120 layouts and keeping the most likely one.
+/// </summary>
+internal static class LaneAssignment
+{
+    internal static readonly string[] RiotPositions = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
+
+    private const int Smite = 11, Heal = 7, Barrier = 21, Teleport = 12, Exhaust = 3, Ignite = 14;
+
+    internal static int[] Assign(IReadOnlyList<LanePick> picks, IReadOnlyDictionary<int, double[]> championRoles)
+    {
+        if (picks.Count != 5) return Enumerable.Range(0, picks.Count).ToArray();
+        var scores = picks.Select(pick => Enumerable.Range(0, 5).Select(role => Score(pick, role, championRoles)).ToArray()).ToArray();
+        int[]? best = null;
+        var bestScore = double.NegativeInfinity;
+        foreach (var layout in Permutations([0, 1, 2, 3, 4]))
+        {
+            var total = 0d;
+            for (var i = 0; i < 5; i++) total += scores[i][layout[i]];
+            if (total > bestScore)
+            {
+                bestScore = total;
+                best = layout;
+            }
+        }
+        return best!;
+    }
+
+    internal static double Score(LanePick pick, int role, IReadOnlyDictionary<int, double[]> championRoles)
+    {
+        var score = 0d;
+        if (pick.ChampionId is int championId && championRoles.TryGetValue(championId, out var counts))
+        {
+            var total = counts.Sum();
+            // Light smoothing so a champion seen in only a few games does not lock a role.
+            score += Math.Log((counts[role] + 0.5) / (total + 2.5));
+        }
+        else
+        {
+            score += Math.Log(0.2);
+        }
+
+        bool Has(int spell) => pick.Spell1Id == spell || pick.Spell2Id == spell;
+        if (Has(Smite)) score += role == 1 ? 6 : -6;
+        else if (role == 1) score -= 4;
+        if (Has(Heal) || Has(Barrier)) score += role == 3 ? 1.2 : role == 4 ? 0.2 : 0;
+        if (Has(Teleport)) score += role == 0 ? 0.8 : role == 2 ? 0.4 : role == 4 ? -0.6 : 0;
+        if (Has(Exhaust)) score += role == 4 ? 0.8 : 0;
+        if (Has(Ignite)) score += role == 4 ? 0.3 : role == 2 || role == 0 ? 0.2 : 0;
+        return score;
+    }
+
+    private static IEnumerable<int[]> Permutations(int[] items, int start = 0)
+    {
+        if (start == items.Length - 1)
+        {
+            yield return (int[])items.Clone();
+            yield break;
+        }
+        for (var i = start; i < items.Length; i++)
+        {
+            (items[start], items[i]) = (items[i], items[start]);
+            foreach (var permutation in Permutations(items, start + 1)) yield return permutation;
+            (items[start], items[i]) = (items[i], items[start]);
+        }
+    }
+}
+
 internal static class ActivityRefreshSchedule
 {
     // Cron-only community runners share the website's Riot key, so they keep the
@@ -6999,21 +7231,23 @@ internal static class ActivityRefreshSchedule
         _ => cronOnly ? 15 : 3,
     };
 
-    internal static TimeSpan IntervalFor(int games24h, int games7d)
+    internal static TimeSpan IntervalFor(int games24h, int games7d, int? games30d = null)
     {
         // Direct host mode only. Busy players come back every 10 minutes; a
         // refresh with no new games costs ~2 Riot calls (league + match ids).
         if (games24h >= 3) return TimeSpan.FromMinutes(10);
         if (games24h >= 1 || games7d >= 3) return TimeSpan.FromMinutes(30);
         if (games7d >= 1) return TimeSpan.FromMinutes(90);
-        return TimeSpan.FromHours(6);
+        if ((games30d ?? games7d) >= 1) return TimeSpan.FromHours(6);
+        // Nothing in a month: one cheap check a day still catches a comeback.
+        return TimeSpan.FromHours(24);
     }
 
-    internal static double DueScore(DateTime? lastFetchedAt, int games24h, int games7d, DateTime now)
+    internal static double DueScore(DateTime? lastFetchedAt, int games24h, int games7d, DateTime now, int? games30d = null)
     {
         if (lastFetchedAt is null) return double.MaxValue;
         return Math.Max(0, (now - lastFetchedAt.Value).TotalMilliseconds) /
-               IntervalFor(games24h, games7d).TotalMilliseconds;
+               IntervalFor(games24h, games7d, games30d).TotalMilliseconds;
     }
 
     internal static double PlayerScore(
@@ -7022,11 +7256,12 @@ internal static class ActivityRefreshSchedule
         bool syncMatches,
         int games24h,
         int games7d,
-        DateTime now)
+        DateTime now,
+        int? games30d = null)
     {
-        var rankScore = DueScore(rankFetchedAt, games24h, games7d, now);
+        var rankScore = DueScore(rankFetchedAt, games24h, games7d, now, games30d);
         return syncMatches
-            ? Math.Max(rankScore, DueScore(matchSyncedAt ?? rankFetchedAt, games24h, games7d, now))
+            ? Math.Max(rankScore, DueScore(matchSyncedAt ?? rankFetchedAt, games24h, games7d, now, games30d))
             : rankScore;
     }
 }

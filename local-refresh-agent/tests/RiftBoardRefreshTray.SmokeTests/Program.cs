@@ -51,17 +51,69 @@ if (CSharpRefreshService.HasCachedLolMatchDetail(new BsonDocument
     failures.Add("LoL cache: null raw detail should be fetched again");
 }
 var scheduleNow = new DateTime(2026, 12, 13, 0, 0, 0, DateTimeKind.Utc);
+{
+    // Blue side from the screenshot: Galio, Lulu, Zeri, Kha'Zix (Smite), Cho'Gath.
+    var roles = new Dictionary<int, double[]>
+    {
+        [3] = [30, 0, 60, 0, 10],    // Galio
+        [117] = [2, 0, 3, 0, 95],    // Lulu
+        [221] = [0, 0, 5, 95, 0],    // Zeri
+        [121] = [0, 95, 5, 0, 0],    // Kha'Zix
+        [31] = [70, 15, 10, 0, 5],   // Cho'Gath
+    };
+    var lanes = LaneAssignment.Assign(
+    [
+        new LanePick(3, 4, 12),
+        new LanePick(117, 4, 3),
+        new LanePick(221, 4, 7),
+        new LanePick(121, 4, 11),
+        new LanePick(31, 4, 12),
+    ], roles);
+    if (!lanes.SequenceEqual(new[] { 2, 4, 3, 1, 0 }))
+    {
+        failures.Add($"lane assignment: expected mid/sup/bot/jg/top, got {string.Join(",", lanes)}");
+    }
+    var unknown = LaneAssignment.Assign(
+    [
+        new LanePick(null, 4, 14), new LanePick(null, 4, 11), new LanePick(null, 4, 12),
+        new LanePick(null, 4, 7), new LanePick(null, 4, 3),
+    ], new Dictionary<int, double[]>());
+    if (unknown[1] != 1 || unknown[3] != 3)
+    {
+        failures.Add($"lane assignment: spells should place smite jungle and heal bot, got {string.Join(",", unknown)}");
+    }
+}
+{
+    using var doubles = System.Text.Json.JsonDocument.Parse("{\"gameCreation\":1797099229385.0,\"queueId\":420.0,\"x\":1.5}");
+    var root = doubles.RootElement;
+    var getLong = typeof(CSharpRefreshService).GetMethod("GetLong", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+    var getInt = typeof(CSharpRefreshService).GetMethod("GetInt", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, [typeof(System.Text.Json.JsonElement), typeof(string)])!;
+    if ((long?)getLong.Invoke(null, [root, "gameCreation"]) != 1797099229385L ||
+        (int?)getInt.Invoke(null, [root, "queueId"]) != 420 ||
+        (long?)getLong.Invoke(null, [root, "x"]) is not null)
+    {
+        failures.Add("json numbers: integral doubles from website-saved matches should parse");
+    }
+}
+if (!CSharpRefreshService.IsDeadLocalLeaseOwner($"{Environment.MachineName}:999999:x") ||
+    CSharpRefreshService.IsDeadLocalLeaseOwner($"{Environment.MachineName}:{Environment.ProcessId}:x") ||
+    CSharpRefreshService.IsDeadLocalLeaseOwner("OTHER-PC:999999:x") ||
+    CSharpRefreshService.IsDeadLocalLeaseOwner(null))
+{
+    failures.Add("lease: only a dead process on this PC should release a held lease");
+}
 if (ActivityRefreshSchedule.IntervalFor(3, 3) != TimeSpan.FromMinutes(10) ||
     ActivityRefreshSchedule.IntervalFor(1, 1) != TimeSpan.FromMinutes(30) ||
     ActivityRefreshSchedule.IntervalFor(0, 3) != TimeSpan.FromMinutes(30) ||
     ActivityRefreshSchedule.IntervalFor(0, 1) != TimeSpan.FromMinutes(90) ||
-    ActivityRefreshSchedule.IntervalFor(0, 0) != TimeSpan.FromHours(6))
+    ActivityRefreshSchedule.IntervalFor(0, 0, 1) != TimeSpan.FromHours(6) ||
+    ActivityRefreshSchedule.IntervalFor(0, 0, 0) != TimeSpan.FromHours(24))
 {
     failures.Add("activity schedule: wrong refresh interval for recent game counts");
 }
 if (ActivityRefreshSchedule.DueScore(scheduleNow.AddMinutes(-9), 3, 3, scheduleNow) >= 1 ||
     ActivityRefreshSchedule.DueScore(scheduleNow.AddMinutes(-10), 3, 3, scheduleNow) < 1 ||
-    ActivityRefreshSchedule.DueScore(scheduleNow.AddHours(-6), 0, 0, scheduleNow) < 1)
+    ActivityRefreshSchedule.DueScore(scheduleNow.AddHours(-6), 0, 0, scheduleNow, 1) < 1)
 {
     failures.Add("activity schedule: the due boundary is incorrect");
 }
@@ -69,7 +121,7 @@ if (ActivityRefreshSchedule.DueScore(null, 0, 0, scheduleNow) != double.MaxValue
 {
     failures.Add("activity schedule: a never-refreshed player should be due first");
 }
-if (ActivityRefreshSchedule.DueScore(scheduleNow.AddHours(-8), 0, 0, scheduleNow) <=
+if (ActivityRefreshSchedule.DueScore(scheduleNow.AddHours(-8), 0, 0, scheduleNow, 1) <=
     ActivityRefreshSchedule.DueScore(scheduleNow.AddMinutes(-12), 3, 3, scheduleNow))
 {
     failures.Add("activity schedule: an overdue quiet player should outrank a recently active player");

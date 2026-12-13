@@ -53,6 +53,7 @@ export type MatchParticipant = {
   lastRankFetchAt: string | null;
   rankSource: "self" | "live" | "cache" | "none";
   rankStale: boolean;
+  riftboardPath?: string | null;
 };
 
 export type MatchDetailsResponse = {
@@ -170,6 +171,34 @@ function participantRankStatus(participant: MatchParticipant) {
     return age ? `Cached ${age}${participant.rankStale ? " stale" : ""}` : "Cached";
   }
   return "Unavailable";
+}
+
+/** Tracked players link to their RiftBoard profile; others to OP.GG. */
+function ParticipantLink({
+  participant,
+  linkClass,
+  idleClass,
+}: {
+  participant: MatchParticipant;
+  linkClass: string;
+  idleClass: string;
+}) {
+  if (participant.isMe) return <div className={idleClass}>You</div>;
+  if (participant.riftboardPath) {
+    return (
+      <a href={participant.riftboardPath} className={linkClass}>
+        RiftBoard
+      </a>
+    );
+  }
+  if (participant.opggUrl) {
+    return (
+      <a href={participant.opggUrl} target="_blank" rel="noreferrer" className={linkClass}>
+        OP.GG
+      </a>
+    );
+  }
+  return <div className={idleClass}>-</div>;
 }
 
 function csPerMinute(cs: number | null, durationSeconds: number | null | undefined) {
@@ -618,20 +647,11 @@ function MobileParticipantRow({
 
       <div className="mt-2 flex items-center justify-between gap-2">
         <div className="min-w-0 text-[9px] text-zinc-500">{participantRankStatus(participant)}</div>
-        {!participant.isMe && participant.opggUrl ? (
-          <a
-            href={participant.opggUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="shrink-0 rounded-md bg-zinc-900/40 px-2 py-1 text-[10px] text-zinc-300 transition hover:bg-white/5 hover:text-white"
-          >
-            OP.GG
-          </a>
-        ) : (
-          <div className="shrink-0 rounded-md bg-zinc-900/30 px-2 py-1 text-[9px] text-zinc-600">
-            Tracked
-          </div>
-        )}
+        <ParticipantLink
+          participant={participant}
+          linkClass="shrink-0 rounded-md bg-zinc-900/40 px-2 py-1 text-[10px] text-zinc-300 transition hover:bg-white/5 hover:text-white"
+          idleClass="shrink-0 rounded-md bg-zinc-900/30 px-2 py-1 text-[9px] text-zinc-600"
+        />
       </div>
     </div>
   );
@@ -901,20 +921,11 @@ function TeamTable({
                 <td className="border-t border-white/6 px-2 py-1">
                   <div className="w-[54px] space-y-0.5">
                     <div className="text-[8px] leading-tight text-zinc-500">{participantRankStatus(participant)}</div>
-                    {!participant.isMe && participant.opggUrl ? (
-                      <a
-                        href={participant.opggUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex w-full items-center justify-center rounded-md bg-zinc-950/40 px-1 py-0.5 text-[9px] text-zinc-300 ring-1 ring-white/5 transition hover:bg-white/5 hover:text-white"
-                      >
-                        OP.GG
-                      </a>
-                    ) : (
-                      <div className="rounded-md bg-zinc-950/30 px-1 py-0.5 text-center text-[8px] text-zinc-600 ring-1 ring-white/5">
-                        Tracked
-                      </div>
-                    )}
+                    <ParticipantLink
+                      participant={participant}
+                      linkClass="inline-flex w-full items-center justify-center rounded-md bg-zinc-950/40 px-1 py-0.5 text-[9px] text-zinc-300 ring-1 ring-white/5 transition hover:bg-white/5 hover:text-white"
+                      idleClass="rounded-md bg-zinc-950/30 px-1 py-0.5 text-center text-[8px] text-zinc-600 ring-1 ring-white/5"
+                    />
                   </div>
                 </td>
               </tr>

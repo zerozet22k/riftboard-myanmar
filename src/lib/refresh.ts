@@ -40,6 +40,7 @@ import {
 import { approvedCommunityLeaderboardQuery } from "@/lib/communityLeaderboard";
 import { refreshDueScore } from "@/lib/refreshSchedule.mjs";
 import { slimLolMatchRaw } from "@/lib/matchSlim.mjs";
+import { hydrateTrackedPlayerMatchesFromRaw } from "@/lib/lolMatchHydration";
 import {
   PLAYER_MATCH_RETENTION_LIMIT,
   prunePlayerMatches,
@@ -553,6 +554,9 @@ async function syncMatchIdsForPlayer(params: {
           { upsert: true }
         );
       }
+
+      // Duo partners who are also tracked get this game too (no Riot call).
+      await hydrateTrackedPlayerMatchesFromRaw({ matchId, region: matchRegion, raw: payload });
 
       const summary = extractPlayerMatchSummary(payload, puuid);
 
@@ -1391,15 +1395,17 @@ export async function refreshAllPlayers(opts?: {
     const now = Date.now();
     const dayAgo = now - 24 * 60 * 60 * 1000;
     const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+    const monthAgo = now - 30 * 24 * 60 * 60 * 1000;
     const activity = await PlayerMatch.aggregate<{
       _id: Types.ObjectId;
       games24h: number;
       games7d: number;
+      games30d: number;
     }>([
       {
         $match: {
           playerId: { $in: candidates.map((player) => player._id) },
-          gameCreation: { $gte: weekAgo },
+          gameCreation: { $gte: monthAgo },
         },
       },
       {
@@ -1408,7 +1414,10 @@ export async function refreshAllPlayers(opts?: {
           games24h: {
             $sum: { $cond: [{ $gte: ["$gameCreation", dayAgo] }, 1, 0] },
           },
-          games7d: { $sum: 1 },
+          games7d: {
+            $sum: { $cond: [{ $gte: ["$gameCreation", weekAgo] }, 1, 0] },
+          },
+          games30d: { $sum: 1 },
         },
       },
     ]);
@@ -1419,10 +1428,11 @@ export async function refreshAllPlayers(opts?: {
         const counts = activityByPlayer.get(String(player._id));
         const games24h = counts?.games24h ?? 0;
         const games7d = counts?.games7d ?? 0;
+        const games30d = counts?.games30d ?? 0;
         const rankAt = latestLolRankFetchAt(player) ?? player.lastRefreshAt;
-        const rankScore = refreshDueScore(rankAt, games24h, games7d, now);
+        const rankScore = refreshDueScore(rankAt, games24h, games7d, now, games30d);
         const matchScore = opts?.syncMatches === true && player.matchSync?.enabled !== false
-          ? refreshDueScore(player.matchSync?.lastSyncAt ?? rankAt, games24h, games7d, now)
+          ? refreshDueScore(player.matchSync?.lastSyncAt ?? rankAt, games24h, games7d, now, games30d)
           : 0;
         return { player, score: Math.max(rankScore, matchScore) };
       })
